@@ -186,6 +186,15 @@ public class XmlRepositoryManager
         }
         return obj;
     }
+
+    public OdmaClass getType(OdmaQName classOrAspectName) throws OdmaObjectNotFoundException {
+        OdmaClass clazz = classes.get(classOrAspectName);
+        if(clazz == null)
+        {
+            throw new OdmaObjectNotFoundException("Class or aspect not found: "+classOrAspectName.toString());
+        }
+        return clazz;
+    }
     
     private class ClassPostProcessingData
     {

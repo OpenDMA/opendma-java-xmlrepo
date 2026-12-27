@@ -15,7 +15,9 @@ import org.opendma.api.OdmaContainable;
 import org.opendma.api.OdmaDocument;
 import org.opendma.api.OdmaFolder;
 import org.opendma.api.OdmaId;
+import org.opendma.api.OdmaObject;
 import org.opendma.api.OdmaPropertyInfo;
+import org.opendma.api.OdmaQName;
 import org.opendma.api.OdmaRepository;
 import org.opendma.api.OdmaSession;
 import org.opendma.tck.OdmaTechnologyCompatibilityKit;
@@ -108,6 +110,54 @@ public class XmlRepoTests {
         for (OdmaFolder child : folder.getSubFolders()) {
             verifyFolderTree(child);
         }
+    }
+    
+    @Test
+    public void testGetObject() throws Exception {
+        Adaptor adaptor = new Adaptor();
+        Properties connectionProps = new Properties();
+        connectionProps.put("classpathResource", "TestRepository.xml");
+        OdmaSession session = adaptor.connect(connectionProps);
+        OdmaId repoId = session.getRepositoryIds().get(0);
+        OdmaObject obj = session.getObject(repoId, new OdmaId("test1"), null);
+        List<String> failures = OdmaTechnologyCompatibilityKit.verifyOdmaObject(obj);
+        assertTrue("Failed verifying object "+obj.getId()+": "+failures, failures.isEmpty());
+        session.close();
+    }
+    
+    @Test
+    public void testGetObjectByPath() throws Exception {
+        Adaptor adaptor = new Adaptor();
+        Properties connectionProps = new Properties();
+        connectionProps.put("classpathResource", "TestRepository.xml");
+        OdmaSession session = adaptor.connect(connectionProps);
+        OdmaId repoId = session.getRepositoryIds().get(0);
+        OdmaObject obj = session.getObjectByPath(repoId, "/", null);
+        List<String> failures = OdmaTechnologyCompatibilityKit.verifyOdmaObject(obj);
+        assertTrue("Failed verifying object "+obj.getId()+": "+failures, failures.isEmpty());
+        obj = session.getObjectByPath(repoId, "/HelloWorld.txt", null);
+        failures = OdmaTechnologyCompatibilityKit.verifyOdmaObject(obj);
+        assertTrue("Failed verifying object "+obj.getId()+": "+failures, failures.isEmpty());
+        obj = session.getObjectByPath(repoId, "/TestA/TestA1", null);
+        failures = OdmaTechnologyCompatibilityKit.verifyOdmaObject(obj);
+        assertTrue("Failed verifying object "+obj.getId()+": "+failures, failures.isEmpty());
+        obj = session.getObjectByPath(repoId, "/TestA/TestA1/", null);
+        failures = OdmaTechnologyCompatibilityKit.verifyOdmaObject(obj);
+        assertTrue("Failed verifying object "+obj.getId()+": "+failures, failures.isEmpty());
+        session.close();
+    }
+    
+    @Test
+    public void testGetType() throws Exception {
+        Adaptor adaptor = new Adaptor();
+        Properties connectionProps = new Properties();
+        connectionProps.put("classpathResource", "TestRepository.xml");
+        OdmaSession session = adaptor.connect(connectionProps);
+        OdmaId repoId = session.getRepositoryIds().get(0);
+        OdmaClass clazz = session.getType(repoId, new OdmaQName("TestRepo","TestObjectSubClass"));
+        List<String> failures = OdmaTechnologyCompatibilityKit.verifyOdmaClass(clazz);
+        assertTrue("Failed verifying class "+clazz.getId()+": "+failures, failures.isEmpty());
+        session.close();
     }
 
 }
