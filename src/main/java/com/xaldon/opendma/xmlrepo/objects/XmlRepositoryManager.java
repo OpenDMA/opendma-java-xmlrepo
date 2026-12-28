@@ -269,7 +269,30 @@ public class XmlRepositoryManager
         // add core Odma objects
         try
         {
-            classesHive = new OdmaStaticClassHierarchy("Test","Test",repoId,repoObjId);
+            // name and display name _can_ be replaced by a repository object defined in XML
+            classesHive = new OdmaStaticClassHierarchy("Repository_"+repoObjId.toString(),"XML-based repository "+repoObjId.toString(),repoId,repoObjId) {
+                
+                @Override
+                public boolean getRetrievable(OdmaQName className) {
+                    return true;
+                }
+                
+                @Override
+                public boolean getSearchable(OdmaQName className) {
+                    return true;
+                }
+                
+                @Override
+                public boolean getFullTextSearchable(OdmaQName className) {
+                    return true;
+                }
+                
+                @Override
+                public boolean getFilterable(OdmaQName className, OdmaQName propertyName) {
+                    return true;
+                }
+                
+            };
         }
         catch (OdmaInvalidDataTypeException e)
         {
