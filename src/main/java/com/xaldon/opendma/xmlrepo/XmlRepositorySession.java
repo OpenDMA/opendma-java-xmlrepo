@@ -83,7 +83,10 @@ public class XmlRepositorySession implements OdmaSession
         repoId = repoManager.getRepoId();
         repoList = new ArrayList<OdmaId>(1);
         repoList.add(repoId);
-        supportedQueryLanguages = Collections.unmodifiableList(new ArrayList<OdmaQName>(0));
+        ArrayList<OdmaQName> supportedLanguages = new ArrayList<OdmaQName>(2);
+        supportedLanguages.add(OdmaSession.QUERY_LANG_FULL_TEXT_SEARCH_EXPRESSION);
+        supportedLanguages.add(OdmaSession.QUERY_LANG_OBJECT_SEARCH_EXPRESSION);
+        supportedQueryLanguages = Collections.unmodifiableList(supportedLanguages);
     }
 
     public List<OdmaId> getRepositoryIds()
@@ -174,7 +177,11 @@ public class XmlRepositorySession implements OdmaSession
 
     public OdmaSearchResult search(OdmaId repositoryId, OdmaQName queryLanguage, String query) throws OdmaObjectNotFoundException, OdmaQuerySyntaxException
     {
-    	throw new OdmaQuerySyntaxException("Unsupported query language: "+queryLanguage);
+        if(repoId.equals(repositoryId))
+        {
+            return repoManager.search(queryLanguage, query);
+        }
+        throw new OdmaObjectNotFoundException(repositoryId);
     }
 
     @Override

@@ -1,17 +1,26 @@
 package com.xaldon.opendma.xmlrepo.objects;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -20,6 +29,12 @@ import javax.xml.parsers.ParserConfigurationException;
 
 import org.opendma.api.OdmaClass;
 import org.opendma.api.OdmaCommonNames;
+import org.opendma.api.OdmaContainable;
+import org.opendma.api.OdmaContainer;
+import org.opendma.api.OdmaContent;
+import org.opendma.api.OdmaContentElement;
+import org.opendma.api.OdmaDataContentElement;
+import org.opendma.api.OdmaDocument;
 import org.opendma.api.OdmaGuid;
 import org.opendma.api.OdmaId;
 import org.opendma.api.OdmaObject;
@@ -27,14 +42,43 @@ import org.opendma.api.OdmaProperty;
 import org.opendma.api.OdmaPropertyInfo;
 import org.opendma.api.OdmaQName;
 import org.opendma.api.OdmaRepository;
+import org.opendma.api.OdmaSearchResult;
+import org.opendma.api.OdmaSession;
 import org.opendma.api.OdmaType;
+import org.opendma.api.OdmaVersionCollection;
 import org.opendma.exceptions.OdmaAccessDeniedException;
 import org.opendma.exceptions.OdmaInvalidDataTypeException;
 import org.opendma.exceptions.OdmaObjectNotFoundException;
+import org.opendma.exceptions.OdmaPropertyNotFoundException;
+import org.opendma.exceptions.OdmaQuerySyntaxException;
 import org.opendma.exceptions.OdmaRuntimeException;
 import org.opendma.impl.OdmaPropertyImpl;
 import org.opendma.impl.OdmaProxyFactory;
 import org.opendma.impl.core.OdmaStaticClassHierarchy;
+import org.opendma.parser.ftse.FtseAnd;
+import org.opendma.parser.ftse.FtseExpression;
+import org.opendma.parser.ftse.FtseNot;
+import org.opendma.parser.ftse.FtseOr;
+import org.opendma.parser.ftse.FtseParseException;
+import org.opendma.parser.ftse.FtseParser;
+import org.opendma.parser.ftse.FtsePhrase;
+import org.opendma.parser.ftse.FtseTerm;
+import org.opendma.parser.ose.OseAnd;
+import org.opendma.parser.ose.OseBetween;
+import org.opendma.parser.ose.OseBoolean;
+import org.opendma.parser.ose.OseExpression;
+import org.opendma.parser.ose.OseNot;
+import org.opendma.parser.ose.OseNumber;
+import org.opendma.parser.ose.OseOr;
+import org.opendma.parser.ose.OseParseException;
+import org.opendma.parser.ose.OseParser;
+import org.opendma.parser.ose.OsePropertyPredicate;
+import org.opendma.parser.ose.OseQuery;
+import org.opendma.parser.ose.OseScope;
+import org.opendma.parser.ose.OseString;
+import org.opendma.parser.ose.OseValue;
+import org.opendma.parser.ose.OseValuePredicate;
+import org.opendma.parser.ose.OseValuesPredicate;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -1016,6 +1060,459 @@ public class XmlRepositoryManager
             return new OdmaGuid(new OdmaId(s), this.repoId);
         default:
             throw new OdmaXmlRepositoryException("Implementation error: unknown data type");
+        }
+    }
+
+    public OdmaSearchResult search(OdmaQName queryLanguage, String query) throws OdmaObjectNotFoundException, OdmaQuerySyntaxException {
+        if(OdmaSession.QUERY_LANG_OBJECT_SEARCH_EXPRESSION.equals(queryLanguage)) {
+            return new XmlRepoSearchResult(searchOse(query));
+        }
+        if(OdmaSession.QUERY_LANG_FULL_TEXT_SEARCH_EXPRESSION.equals(queryLanguage)) {
+            return new XmlRepoSearchResult(searchFtse(query));
+        }
+        throw new OdmaQuerySyntaxException("Unsupported query language: "+queryLanguage);
+    }
+
+    private List<OdmaObject> searchOse(String query) throws OdmaQuerySyntaxException {
+        OseQuery ose;
+        try {
+            ose = OseParser.parse(query);
+        } catch (OseParseException ope) {
+            throw new OdmaQuerySyntaxException(ope);
+        }
+        LinkedList<OdmaObject> result = new LinkedList<OdmaObject>();
+        for(OdmaObject obj : objects.values()) {
+            if(testIsLatest(obj) && testOse(obj, ose)) {
+                result.add(obj);
+            }
+        }
+        return result;
+    }
+
+    private boolean testIsLatest(OdmaObject obj) {
+        // only Documents have a version series. All other objects are implicitly the "latest" version.
+        if(!(obj instanceof OdmaDocument)) {
+            return true;
+        }
+        OdmaDocument doc = (OdmaDocument)obj;
+        OdmaVersionCollection vc = doc.getVersionCollection();
+        // if this document is not part of a version collection, it is implicitly the "latest" version.
+        if(vc == null) {
+            return true;
+        }
+        OdmaDocument latest = vc.getLatest();
+        if(latest == null) {
+            return true;
+        }
+        return obj.getId().equals(latest.getId());
+    }
+
+    private boolean testOse(OdmaObject obj, OseQuery ose) {
+        try {
+            if(!obj.instanceOf(OdmaQName.fromString(ose.getClassName()))) {
+                return false;
+            }
+        } catch(Exception e) {
+            return false;
+        }
+        if(ose.getScope() != null && !testOseScope(obj, ose.getScope())) {
+            return false;
+        }
+        if(ose.getFilter() != null && !testOseFilter(obj, ose.getFilter())) {
+            return false;
+        }
+        if(ose.getFulltext() != null && !testFtse(obj, ose.getFulltext())) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean testOseScope(OdmaObject obj, OseScope scope) {
+        if(!(obj instanceof OdmaContainable) || scope.getId().trim().isEmpty()) {
+            return false;
+        }
+        OdmaId scopeId = new OdmaId(scope.getId());
+        if(!(objects.get(scopeId) instanceof OdmaContainer)) {
+            return false;
+        }
+
+        OdmaContainable candidate = (OdmaContainable)obj;
+        if(!scope.isRecursive()) {
+            for(OdmaContainer container : candidate.getContainedIn()) {
+                if(scopeId.equals(container.getId())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        HashSet<OdmaId> visited = new HashSet<OdmaId>();
+        visited.add(candidate.getId());
+        ArrayDeque<OdmaContainable> pending = new ArrayDeque<OdmaContainable>();
+        pending.add(candidate);
+        while(!pending.isEmpty()) {
+            for(OdmaContainer container : pending.removeFirst().getContainedIn()) {
+                OdmaId containerId = container.getId();
+                if(!visited.add(containerId)) {
+                    continue;
+                }
+                if(scopeId.equals(containerId)) {
+                    return true;
+                }
+                if(container instanceof OdmaContainable) {
+                    pending.addLast((OdmaContainable)container);
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean testOseFilter(OdmaObject obj, OseExpression filter) {
+        if(filter instanceof OseAnd) {
+            for(OseExpression arg : ((OseAnd)filter).getArgs()) {
+                if(!testOseFilter(obj, arg)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if(filter instanceof OseOr) {
+            for(OseExpression arg : ((OseOr)filter).getArgs()) {
+                if(testOseFilter(obj, arg)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if(filter instanceof OseNot) {
+            return !testOseFilter(obj, ((OseNot)filter).getArg());
+        }
+        try {
+            if(filter instanceof OsePropertyPredicate) {
+                OsePropertyPredicate predicate = (OsePropertyPredicate)filter;
+                OdmaProperty property = obj.getProperty(OdmaQName.fromString(predicate.getProperty()));
+                if(!supportsOsePredicate(property, predicate.getOp())) {
+                    return false;
+                }
+                if("isNull".equals(predicate.getOp())) {
+                    return property.getValue() == null;
+                }
+                return !((Iterable<?>)property.getValue()).iterator().hasNext();
+            }
+            if(filter instanceof OseValuePredicate) {
+                OseValuePredicate predicate = (OseValuePredicate)filter;
+                OdmaProperty property = obj.getProperty(OdmaQName.fromString(predicate.getProperty()));
+                if(!supportsOsePredicate(property, predicate.getOp())) {
+                    return false;
+                }
+                if("hasValue".equals(predicate.getOp())) {
+                    return testOseMembership(property, Collections.singletonList(predicate.getValue()));
+                }
+                return testOseComparison(normalizeOseValue(property.getValue()),
+                        property.getType(), predicate.getValue(), predicate.getOp());
+            }
+            if(filter instanceof OseValuesPredicate) {
+                OseValuesPredicate predicate = (OseValuesPredicate)filter;
+                OdmaProperty property = obj.getProperty(OdmaQName.fromString(predicate.getProperty()));
+                return supportsOsePredicate(property, predicate.getOp())
+                        && testOseMembership(property, predicate.getValues());
+            }
+            if(filter instanceof OseBetween) {
+                OseBetween between = (OseBetween)filter;
+                OdmaProperty property = obj.getProperty(OdmaQName.fromString(between.getProperty()));
+                if(!supportsOsePredicate(property, "between")) {
+                    return false;
+                }
+                Object value = normalizeOseValue(property.getValue());
+                return testOseComparison(value, property.getType(), between.getLower(), "ge")
+                        && testOseComparison(value, property.getType(), between.getUpper(), "le");
+            }
+        } catch(OdmaPropertyNotFoundException | ArithmeticException | NumberFormatException | DateTimeParseException e) {
+            // An absent property or a literal incompatible with this object's property cannot match.
+            return false;
+        }
+        return false;
+    }
+
+    private boolean supportsOsePredicate(OdmaProperty property, String op) {
+        OdmaType type = property.getType();
+        if(type == OdmaType.GUID) {
+            return false;
+        }
+        boolean multiValue = property.isMultiValue();
+        switch(op) {
+        case "isNull":
+            return !multiValue;
+        case "isEmpty":
+            return multiValue;
+        case "eq":
+        case "in":
+            return !multiValue && (supportsOseOrdering(type) || type == OdmaType.BOOLEAN || type == OdmaType.REFERENCE);
+        case "lt":
+        case "le":
+        case "gt":
+        case "ge":
+        case "between":
+            return !multiValue && supportsOseOrdering(type);
+        case "hasValue":
+        case "hasAny":
+            return multiValue && (supportsOseOrdering(type) || type == OdmaType.BOOLEAN || type == OdmaType.REFERENCE);
+        default:
+            return false;
+        }
+    }
+
+    private boolean supportsOseOrdering(OdmaType type) {
+        switch(type) {
+        case STRING:
+        // The Java API wraps OpenDMA string IDs.
+        case ID:
+        case SHORT:
+        case INTEGER:
+        case LONG:
+        case FLOAT:
+        case DOUBLE:
+        case DATETIME:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    private boolean testOseMembership(OdmaProperty property, List<OseValue> literals) {
+        HashSet<Object> expected = new HashSet<Object>();
+        for(OseValue literal : literals) {
+            Object value = convertOseLiteral(property.getType(), literal);
+            if(value == null) {
+                return false;
+            }
+            expected.add(value);
+        }
+        if(!property.isMultiValue()) {
+            return expected.contains(normalizeOseValue(property.getValue()));
+        }
+        for(Object value : (Iterable<?>)property.getValue()) {
+            if(expected.contains(normalizeOseValue(value))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean testOseComparison(Object actual, OdmaType type, OseValue literal, String op) {
+        if(actual == null) {
+            return false;
+        }
+        Object expected = convertOseLiteral(type, literal);
+        if(expected == null) {
+            return false;
+        }
+        if("eq".equals(op)) {
+            return actual.equals(expected);
+        }
+        // The literal and property value are represented by the same comparable Java type.
+        int comparison = ((Comparable<Object>)actual).compareTo(expected);
+        switch(op) {
+        case "lt": return comparison < 0;
+        case "le": return comparison <= 0;
+        case "gt": return comparison > 0;
+        case "ge": return comparison >= 0;
+        default: return false;
+        }
+    }
+
+    private Object normalizeOseValue(Object value) {
+        if(value instanceof Date) {
+            return ((Date)value).toInstant();
+        }
+        if(value instanceof OdmaObject) {
+            return ((OdmaObject)value).getId().toString();
+        }
+        if(value instanceof OdmaId) {
+            return value.toString();
+        }
+        if(value instanceof Float) {
+            float number = (Float)value;
+            return Float.isNaN(number) ? null : number + 0.0f;
+        }
+        if(value instanceof Double) {
+            double number = (Double)value;
+            return Double.isNaN(number) ? null : number + 0.0d;
+        }
+        return value;
+    }
+
+    private Object convertOseLiteral(OdmaType type, OseValue literal) {
+        switch(type) {
+        case STRING:
+        case ID:
+        case REFERENCE:
+            return literal instanceof OseString ? ((OseString)literal).getValue() : null;
+        case BOOLEAN:
+            return literal instanceof OseBoolean ? ((OseBoolean)literal).getValue() : null;
+        case DATETIME:
+            return literal instanceof OseString
+                    ? OffsetDateTime.parse(((OseString)literal).getValue()).toInstant() : null;
+        default:
+            if(!(literal instanceof OseNumber)) {
+                return null;
+            }
+        }
+        OseNumber number = (OseNumber)literal;
+        switch(type) {
+        case SHORT: return number.bigDecimalValue().shortValueExact();
+        case INTEGER: return number.intValue();
+        case LONG: return number.longValue();
+        case FLOAT:
+            float floatValue = number.floatValue();
+            return Float.isFinite(floatValue) ? floatValue + 0.0f : null;
+        case DOUBLE:
+            double doubleValue = number.doubleValue();
+            return Double.isFinite(doubleValue) ? doubleValue + 0.0d : null;
+        default: return null;
+        }
+    }
+
+    private List<OdmaObject> searchFtse(String query) throws OdmaQuerySyntaxException {
+        FtseExpression ftse;
+        try {
+            ftse = FtseParser.parse(query);
+        } catch (FtseParseException fpe) {
+            throw new OdmaQuerySyntaxException(fpe);
+        }
+        LinkedList<OdmaObject> result = new LinkedList<OdmaObject>();
+        for(OdmaObject obj : objects.values()) {
+            if(testIsLatest(obj) && testFtse(obj, ftse)) {
+                result.add(obj);
+            }
+        }
+        return result;
+    }
+
+    private boolean testFtse(OdmaObject obj, FtseExpression ftse) {
+        if(!(obj instanceof OdmaDocument)) {
+            return false;
+        }
+        OdmaDocument doc = (OdmaDocument)obj;
+        for(OdmaContentElement ce : doc.getContentElements()) {
+            if(ce instanceof OdmaDataContentElement) {
+                OdmaContent content = ((OdmaDataContentElement)ce).getContent();
+                if(content != null && testFtse(content, ftse)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean testFtse(OdmaContent content, FtseExpression ftse) {
+        byte[] bytes;
+        try {
+            bytes = readFtseContent(content);
+        } catch(IOException | OdmaRuntimeException | IllegalArgumentException e) {
+            // Unreadable content cannot satisfy the expression, even when it contains an exclusion.
+            return false;
+        }
+        foldAsciiCase(bytes);
+        return testFtse(bytes, ftse);
+    }
+
+    private byte[] readFtseContent(OdmaContent content) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        try(BufferedInputStream input = new BufferedInputStream(content.getStream())) {
+            if(isZip(input)) {
+                try(ZipInputStream zip = new ZipInputStream(input)) {
+                    boolean firstFile = true;
+                    ZipEntry entry;
+                    while((entry = zip.getNextEntry()) != null) {
+                        if(entry.isDirectory()) {
+                            continue;
+                        }
+                        if(!firstFile) {
+                            // Keep adjacent entries from forming an artificial word or phrase.
+                            bytes.write(0);
+                        }
+                        appendFtseBytes(zip, bytes, buffer);
+                        firstFile = false;
+                    }
+                }
+            } else {
+                appendFtseBytes(input, bytes, buffer);
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private boolean isZip(BufferedInputStream input) throws IOException {
+        input.mark(4);
+        int first = input.read();
+        int second = input.read();
+        int third = input.read();
+        int fourth = input.read();
+        input.reset();
+        // A ZIP starts with a local file header, or an end record if the archive is empty.
+        return first == 'P' && second == 'K'
+                && ((third == 3 && fourth == 4) || (third == 5 && fourth == 6));
+    }
+
+    private void appendFtseBytes(InputStream input, ByteArrayOutputStream output, byte[] buffer) throws IOException {
+        int count;
+        while((count = input.read(buffer)) != -1) {
+            output.write(buffer, 0, count);
+        }
+    }
+
+    private boolean testFtse(byte[] content, FtseExpression ftse) {
+        if(ftse instanceof FtseAnd) {
+            for(FtseExpression operand : ((FtseAnd)ftse).getOperands()) {
+                if(!testFtse(content, operand)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if(ftse instanceof FtseOr) {
+            for(FtseExpression operand : ((FtseOr)ftse).getOperands()) {
+                if(testFtse(content, operand)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if(ftse instanceof FtseNot) {
+            return !testFtse(content, ((FtseNot)ftse).getOperand());
+        }
+        if(ftse instanceof FtseTerm) {
+            return containsFtseText(content, ((FtseTerm)ftse).getValue());
+        }
+        if(ftse instanceof FtsePhrase) {
+            return containsFtseText(content, ((FtsePhrase)ftse).getValue());
+        }
+        return false;
+    }
+
+    private boolean containsFtseText(byte[] content, String text) {
+        byte[] needle = text.getBytes(StandardCharsets.UTF_8);
+        foldAsciiCase(needle);
+        for(int start = 0; start <= content.length - needle.length; start++) {
+            int offset = 0;
+            while(offset < needle.length && content[start + offset] == needle[offset]) {
+                offset++;
+            }
+            if(offset == needle.length) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void foldAsciiCase(byte[] bytes) {
+        for(int i = 0; i < bytes.length; i++) {
+            if(bytes[i] >= 'A' && bytes[i] <= 'Z') {
+                bytes[i] = (byte)(bytes[i] + ('a' - 'A'));
+            }
         }
     }
 
